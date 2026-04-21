@@ -1,0 +1,713 @@
+import tensorflow as tf
+
+from tensorflow.keras import layers, models
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.callbacks import EarlyStopping
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.applications import VGG16, ResNet50, EfficientNetB0
+from tensorflow.keras.applications.vgg16 import preprocess_input as vgg_preprocess
+from tensorflow.keras.applications.resnet50 import preprocess_input as resnet_preprocess
+from tensorflow.keras.applications.efficientnet import preprocess_input as eff_preprocess
+from sklearn.metrics import classification_report, confusion_matrix
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+
+# ── Reproducibility ───────────────────────────────────────────────────────────
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)# =============================================================================
+# Brain Tumor MRI Classification — FULLY CORRECTED CODE
+# Paper: An Explainable Deep Learning Framework for Brain Tumor Classification
+#        Using Grad-CAM Visualization
+#
+# ALL FIXES APPLIED:
+#   FIX 1  — Separate EarlyStopping per model (no shared state)
+#   FIX 2  — evaluate_model does NOT pass preprocess_fn for transfer models
+#             (their generators already preprocess; doing it twice corrupts input)
+#   FIX 3  — tape.watch(conv_output) added in make_gradcam_heatmap_vgg
+#             (without this, grads = None and code crashes)
+#   FIX 4  — run_gradcam renamed to run_gradcam_vgg to avoid name conflict
+#             with the generic run_gradcam defined in Section 4
+#   FIX 5  — All Grad-CAM plots saved to /kaggle/working/ so they appear
+#             in the Kaggle Output tab after Save Version
+#   FIX 6  — Redundant re-import of vgg_preprocess inside run_gradcam_vgg removed
+# =============================================================================
+
+# ── Imports ───────────────────────────────────────────────────────────────────
+import os
+import random
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import cv2
+
+tf.random.set_seed(SEED)
+
+# ── GPU / TF check ────────────────────────────────────────────────────────────
+print("TensorFlow Version:", tf.__version__)
+print("GPU Devices:", tf.config.list_physical_devices('GPU'))
+
+# ── List input files ──────────────────────────────────────────────────────────
+for dirname, _, filenames in os.walk('/kaggle/input'):
+    print(dirname)
+
+# =============================================================================
+# SECTION 1 — Paths & Hyperparameters
+# =============================================================================
+train_dir  = "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Training"
+test_dir   = "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing"
+OUTPUT_DIR = "/kaggle/working/"
+
+IMG_SIZE   = (224, 224)
+BATCH_SIZE = 32
+EPOCHS     = 10
+
+# =============================================================================
+# SECTION 2 — CNN Data Generators (rescale=1./255 for plain CNN only)
+# =============================================================================
+cnn_train_datagen = ImageDataGenerator(
+    rescale=1./255,
+    rotation_range=10,
+    zoom_range=0.1,
+    horizontal_flip=True,
+    validation_split=0.2
+)
+cnn_test_datagen = ImageDataGenerator(rescale=1./255)
+
+train_data = cnn_train_datagen.flow_from_directory(
+    train_dir,
+    target_size=IMG_SIZE,
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    subset='training',
+    seed=SEED
+)
+val_data = cnn_train_datagen.flow_from_directory(
+    train_dir,
+    target_size=IMG_SIZE,
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    subset='validation',
+    seed=SEED
+)
+test_data = cnn_test_datagen.flow_from_directory(
+    test_dir,
+    target_size=IMG_SIZE,
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    shuffle=False
+)
+
+class_names = list(train_data.class_indices.keys())
+print("Classes:", class_names)
+NUM_CLASSES = train_data.num_classes
+
+# ── Sample image grid ─────────────────────────────────────────────────────────
+images, labels = next(train_data)
+plt.figure(figsize=(10, 8))
+for i in range(6):
+    plt.subplot(2, 3, i + 1)
+    plt.imshow(images[i])
+    plt.title(class_names[np.argmax(labels[i])])
+    plt.axis('off')
+plt.suptitle("Sample Training Images")
+plt.tight_layout()
+plt.savefig(os.path.join(OUTPUT_DIR, 'sample_training_images.png'), dpi=150)
+plt.show()
+
+# =============================================================================
+# SECTION 3 — Helper Functions
+# =============================================================================
+
+def make_history_table(history_obj):
+    """Convert a Keras History object into a clean DataFrame."""
+    df = pd.DataFrame(history_obj.history)
+    df['epoch']        = range(1, len(df) + 1)
+    df['accuracy']     = df['accuracy']     * 100
+    df['val_accuracy'] = df['val_accuracy'] * 100
+    df.rename(columns={
+        'accuracy':     'Train Accuracy (%)',
+        'val_accuracy': 'Validation Accuracy (%)',
+        'loss':         'Train Loss',
+        'val_loss':     'Validation Loss'
+    }, inplace=True)
+    df = df[['epoch', 'Train Accuracy (%)', 'Validation Accuracy (%)',
+             'Train Loss', 'Validation Loss']]
+    return df.round(2)
+
+
+def plot_history(history_obj, model_name):
+    """Plot and SAVE training & validation accuracy and loss curves."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+
+    ax1.plot(history_obj.history['accuracy'],     label='Train')
+    ax1.plot(history_obj.history['val_accuracy'], label='Validation')
+    ax1.set_title(f'{model_name} — Accuracy')
+    ax1.set_xlabel('Epoch')
+    ax1.set_ylabel('Accuracy')
+    ax1.legend()
+
+    ax2.plot(history_obj.history['loss'],     label='Train')
+    ax2.plot(history_obj.history['val_loss'], label='Validation')
+    ax2.set_title(f'{model_name} — Loss')
+    ax2.set_xlabel('Epoch')
+    ax2.set_ylabel('Loss')
+    ax2.legend()
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, f'{model_name}_training_curves.png'), dpi=150)
+    plt.show()
+    print(f"Saved: {model_name}_training_curves.png")
+
+
+def evaluate_model(model, test_gen, model_name):
+    """
+    Evaluate a model on its test generator.
+    NOTE: Do NOT pass preprocessing here — each model's generator already
+    applies the correct preprocessing. Preprocessing twice corrupts inputs.
+    Returns test accuracy (float).
+    """
+    test_gen.reset()
+
+    y_pred = np.argmax(model.predict(test_gen), axis=1)
+    y_true = test_gen.classes[:len(y_pred)]
+
+    acc = round(np.mean(y_pred == y_true) * 100, 2)
+    print(f"\n{'='*50}")
+    print(f"{model_name}  —  Test Accuracy: {acc}%")
+    print('='*50)
+    print(classification_report(y_true, y_pred, target_names=class_names))
+
+    cm = confusion_matrix(y_true, y_pred)
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt='d',
+                xticklabels=class_names, yticklabels=class_names,
+                cmap='Blues')
+    plt.title(f'{model_name} — Confusion Matrix')
+    plt.xlabel('Predicted')
+    plt.ylabel('Actual')
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, f'{model_name}_confusion_matrix.png'), dpi=150)
+    plt.show()
+    print(f"Saved: {model_name}_confusion_matrix.png")
+
+    return acc
+
+
+# ── Generalized Grad-CAM (works for CNN, ResNet50, EfficientNetB0) ─────────
+def make_gradcam_heatmap(img_array, model, last_conv_layer_name):
+    """
+    Compute Grad-CAM heatmap for any single-input Sequential/Functional model.
+
+    Layer name reference:
+        CNN            ->  'conv2d_2'
+        ResNet50       ->  'conv5_block3_out'
+        EfficientNetB0 ->  'top_conv'
+    """
+    grad_model = tf.keras.models.Model(
+        inputs=model.inputs,
+        outputs=[model.get_layer(last_conv_layer_name).output, model.output]
+    )
+
+    with tf.GradientTape() as tape:
+        conv_output, preds = grad_model(img_array, training=False)
+        tape.watch(conv_output)   # must watch non-Variable tensors explicitly
+        pred_index    = tf.argmax(preds[0])
+        class_channel = preds[:, pred_index]
+
+    grads        = tape.gradient(class_channel, conv_output)
+    pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+
+    heatmap = conv_output[0] @ pooled_grads[..., tf.newaxis]
+    heatmap = tf.squeeze(heatmap)
+    heatmap = tf.maximum(heatmap, 0)
+
+    max_val = tf.math.reduce_max(heatmap)
+    heatmap = tf.zeros_like(heatmap) if max_val == 0 else heatmap / max_val
+
+    return heatmap.numpy(), pred_index.numpy(), preds.numpy()
+
+
+def run_gradcam(img_path, model, last_conv_layer_name, model_name,
+                preprocess_fn=None, save_index=None):
+    """Load an image, run Grad-CAM, display and SAVE Original / Heatmap / Overlay."""
+    img = cv2.imread(img_path)
+    if img is None:
+        print(f"[WARNING] Could not read image: {img_path}")
+        return
+
+    img     = cv2.resize(img, (224, 224))
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    if preprocess_fn is not None:
+        img_array = preprocess_fn(np.expand_dims(img_rgb.astype('float32'), axis=0))
+    else:
+        img_array = np.expand_dims(img_rgb, axis=0) / 255.0
+
+    heatmap, pred_index, preds = make_gradcam_heatmap(
+        img_array, model, last_conv_layer_name
+    )
+
+    actual_class    = img_path.split("/")[-2]
+    predicted_class = class_names[pred_index]
+
+    heatmap_resized = cv2.resize(heatmap, (224, 224))
+    heatmap_uint8   = np.uint8(255 * heatmap_resized)
+    heatmap_color   = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
+    superimposed    = cv2.addWeighted(img, 0.6, heatmap_color, 0.4, 0)
+
+    plt.figure(figsize=(12, 4))
+    plt.subplot(1, 3, 1)
+    plt.imshow(img_rgb)
+    plt.title("Original Image")
+    plt.axis("off")
+
+    plt.subplot(1, 3, 2)
+    plt.imshow(cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB))
+    plt.title("Grad-CAM Heatmap")
+    plt.axis("off")
+
+    plt.subplot(1, 3, 3)
+    plt.imshow(cv2.cvtColor(superimposed, cv2.COLOR_BGR2RGB))
+    plt.title(f"{model_name}\nActual: {actual_class} | Pred: {predicted_class}")
+    plt.axis("off")
+
+    plt.tight_layout()
+
+    # Save to /kaggle/working/ so it appears in the Output tab
+    fname = f'gradcam_{model_name}_{actual_class}_{save_index}.png'
+    plt.savefig(os.path.join(OUTPUT_DIR, fname), dpi=100, bbox_inches='tight')
+    plt.show()
+    print(f"Saved: {fname}")
+
+
+# ── VGG16-specific Grad-CAM (Sequential model with base_model as first layer) ─
+def make_gradcam_heatmap_vgg(img_array, full_model, last_conv_layer_name="block5_conv3"):
+    """
+    VGG16 is wrapped as Sequential([base_vgg, GAP, Dense, ...]).
+    We must split it into conv_model + classifier_model separately
+    because model.get_layer('block5_conv3') won't find nested layers directly.
+    """
+    base_model        = full_model.layers[0]   # the VGG16 base
+    classifier_layers = full_model.layers[1:]  # GAP, Dense, Dropout, Dense
+
+    last_conv_layer = base_model.get_layer(last_conv_layer_name)
+    conv_model      = tf.keras.models.Model(base_model.input, last_conv_layer.output)
+
+    classifier_input = tf.keras.Input(shape=last_conv_layer.output.shape[1:])
+    x = classifier_input
+    for layer in classifier_layers:
+        x = layer(x)
+    classifier_model = tf.keras.models.Model(classifier_input, x)
+
+    with tf.GradientTape() as tape:
+        conv_output = conv_model(img_array, training=False)
+        tape.watch(conv_output)          # FIX: watch non-Variable tensor explicitly
+        preds         = classifier_model(conv_output, training=False)
+        pred_index    = tf.argmax(preds[0])
+        class_channel = preds[:, pred_index]
+
+    grads        = tape.gradient(class_channel, conv_output)
+    pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+
+    conv_output = conv_output[0]
+    heatmap = conv_output @ pooled_grads[..., tf.newaxis]
+    heatmap = tf.squeeze(heatmap)
+    heatmap = tf.maximum(heatmap, 0)
+
+    max_val = tf.math.reduce_max(heatmap)
+    heatmap = tf.zeros_like(heatmap) if max_val == 0 else heatmap / max_val
+
+    return heatmap.numpy(), pred_index.numpy(), preds.numpy()
+
+
+def run_gradcam_vgg(img_path, save_index=None):
+    """VGG16-specific Grad-CAM runner. Saves output to /kaggle/working/."""
+    img = cv2.imread(img_path)
+    if img is None:
+        print(f"[WARNING] Could not read image: {img_path}")
+        return
+
+    img     = cv2.resize(img, (224, 224))
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    img_array = vgg_preprocess(
+        np.expand_dims(img_rgb.astype('float32'), axis=0)
+    )
+
+    heatmap, pred_index, preds = make_gradcam_heatmap_vgg(
+        img_array,
+        vgg_model,
+        last_conv_layer_name="block5_conv3"
+    )
+
+    actual_class    = img_path.split("/")[-2]
+    predicted_class = class_names[pred_index]
+
+    print(f"Image     : {img_path}")
+    print(f"Actual    : {actual_class}")
+    print(f"Predicted : {predicted_class}")
+    print(f"Confidence: {preds[0][pred_index]:.4f}\n")
+
+    heatmap_resized  = cv2.resize(heatmap, (224, 224))
+    heatmap_uint8    = np.uint8(255 * heatmap_resized)
+    heatmap_color    = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
+    superimposed_img = cv2.addWeighted(img, 0.6, heatmap_color, 0.4, 0)
+
+    plt.figure(figsize=(12, 4))
+
+    plt.subplot(1, 3, 1)
+    plt.imshow(img_rgb)
+    plt.title("Original Image")
+    plt.axis("off")
+
+    plt.subplot(1, 3, 2)
+    plt.imshow(cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB))
+    plt.title("Grad-CAM Heatmap")
+    plt.axis("off")
+
+    plt.subplot(1, 3, 3)
+    plt.imshow(cv2.cvtColor(superimposed_img, cv2.COLOR_BGR2RGB))
+    plt.title(f"VGG16\nActual: {actual_class} | Pred: {predicted_class}")
+    plt.axis("off")
+
+    plt.tight_layout()
+
+    # Save so it appears in the Kaggle Output tab
+    fname = f'gradcam_VGG16_{actual_class}_{save_index}.png'
+    plt.savefig(os.path.join(OUTPUT_DIR, fname), dpi=100, bbox_inches='tight')
+    plt.show()
+    print(f"Saved: {fname}")
+
+
+# =============================================================================
+# SECTION 4 — Model 1: Custom CNN
+# =============================================================================
+cnn_model = models.Sequential([
+    layers.Input(shape=(224, 224, 3)),
+
+    layers.Conv2D(32, (3, 3), activation='relu', padding='same'),
+    layers.MaxPooling2D(2, 2),
+
+    layers.Conv2D(64, (3, 3), activation='relu', padding='same'),
+    layers.MaxPooling2D(2, 2),
+
+    layers.Conv2D(128, (3, 3), activation='relu', padding='same'),
+    layers.MaxPooling2D(2, 2),
+
+    layers.Flatten(),
+    layers.Dense(128, activation='relu'),
+    layers.Dropout(0.5),
+    layers.Dense(NUM_CLASSES, activation='softmax')
+])
+
+cnn_model.compile(
+    optimizer='adam',
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+cnn_model.summary()
+
+# FIX 1: fresh EarlyStopping for every model
+early_stop_cnn = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
+
+cnn_history = cnn_model.fit(
+    train_data,
+    validation_data=val_data,
+    epochs=EPOCHS,
+    callbacks=[early_stop_cnn]
+)
+
+cnn_table = make_history_table(cnn_history)
+print(cnn_table)
+cnn_table.to_csv(os.path.join(OUTPUT_DIR, 'CNN_history.csv'), index=False)
+
+plot_history(cnn_history, 'CNN')
+cnn_test_acc = evaluate_model(cnn_model, test_data, 'CNN')
+cnn_model.save(os.path.join(OUTPUT_DIR, 'cnn_brain_tumor.keras'))
+print("CNN model saved.")
+
+# =============================================================================
+# SECTION 5 — Model 2: VGG16 (Transfer Learning + Fine-tuning)
+# =============================================================================
+vgg_train_datagen = ImageDataGenerator(
+    preprocessing_function=vgg_preprocess,
+    rotation_range=10,
+    zoom_range=0.1,
+    horizontal_flip=True,
+    validation_split=0.2
+)
+vgg_test_datagen = ImageDataGenerator(preprocessing_function=vgg_preprocess)
+
+vgg_train_data = vgg_train_datagen.flow_from_directory(
+    train_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', subset='training', seed=SEED
+)
+vgg_val_data = vgg_train_datagen.flow_from_directory(
+    train_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', subset='validation', seed=SEED
+)
+vgg_test_data = vgg_test_datagen.flow_from_directory(
+    test_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', shuffle=False
+)
+
+base_vgg = VGG16(weights='imagenet', include_top=False, input_shape=(224, 224, 3))
+base_vgg.trainable = True
+for layer in base_vgg.layers[:-4]:
+    layer.trainable = False
+
+vgg_model = models.Sequential([
+    base_vgg,
+    layers.GlobalAveragePooling2D(),
+    layers.Dense(128, activation='relu'),
+    layers.Dropout(0.3),
+    layers.Dense(NUM_CLASSES, activation='softmax')
+])
+vgg_model.compile(
+    optimizer=Adam(learning_rate=1e-5),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+vgg_model.summary()
+
+# FIX 1: fresh EarlyStopping
+early_stop_vgg = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
+
+vgg_history = vgg_model.fit(
+    vgg_train_data,
+    validation_data=vgg_val_data,
+    epochs=15,
+    callbacks=[early_stop_vgg]
+)
+
+vgg_table = make_history_table(vgg_history)
+print(vgg_table)
+vgg_table.to_csv(os.path.join(OUTPUT_DIR, 'VGG16_history.csv'), index=False)
+
+best_vgg_row = vgg_table.loc[vgg_table['Validation Accuracy (%)'].idxmax()]
+print("\nBest VGG16 epoch:\n", best_vgg_row)
+
+plot_history(vgg_history, 'VGG16')
+
+# FIX 2: no preprocess_fn — vgg_test_data generator already handles it
+vgg_test_acc = evaluate_model(vgg_model, vgg_test_data, 'VGG16')
+vgg_model.save(os.path.join(OUTPUT_DIR, 'vgg16_brain_tumor.keras'))
+print("VGG16 model saved.")
+
+# =============================================================================
+# SECTION 6 — Model 3: ResNet50 (Transfer Learning + Fine-tuning)
+# =============================================================================
+resnet_train_datagen = ImageDataGenerator(
+    preprocessing_function=resnet_preprocess,
+    rotation_range=10,
+    zoom_range=0.1,
+    horizontal_flip=True,
+    validation_split=0.2
+)
+resnet_test_datagen = ImageDataGenerator(preprocessing_function=resnet_preprocess)
+
+resnet_train_data = resnet_train_datagen.flow_from_directory(
+    train_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', subset='training', seed=SEED
+)
+resnet_val_data = resnet_train_datagen.flow_from_directory(
+    train_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', subset='validation', seed=SEED
+)
+resnet_test_data = resnet_test_datagen.flow_from_directory(
+    test_dir, target_size=IMG_SIZE, batch_size=BATCH_SIZE,
+    class_mode='categorical', shuffle=False
+)
+
+base_resnet = ResNet50(weights='imagenet', include_top=False, input_shape=(224, 224, 3))
+base_resnet.trainable = True
+for layer in base_resnet.layers[:-10]:
+    layer.trainable = False
+
+resnet_model = models.Sequential([
+    base_resnet,
+    layers.GlobalAveragePooling2D(),
+    layers.BatchNormalization(),
+    layers.Dense(128, activation='relu'),
+    layers.Dropout(0.4),
+    layers.Dense(NUM_CLASSES, activation='softmax')
+])
+resnet_model.compile(
+    optimizer=Adam(learning_rate=1e-5),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+resnet_model.summary()
+
+# FIX 1: fresh EarlyStopping
+early_stop_resnet = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
+
+resnet_history = resnet_model.fit(
+    resnet_train_data,
+    validation_data=resnet_val_data,
+    epochs=15,
+    callbacks=[early_stop_resnet]
+)
+
+resnet_table = make_history_table(resnet_history)
+print(resnet_table)
+resnet_table.to_csv(os.path.join(OUTPUT_DIR, 'ResNet50_history.csv'), index=False)
+
+best_resnet_row = resnet_table.loc[resnet_table['Validation Accuracy (%)'].idxmax()]
+print("\nBest ResNet50 epoch:\n", best_resnet_row)
+
+plot_history(resnet_history, 'ResNet50')
+
+# FIX 2: no preprocess_fn
+resnet_test_acc = evaluate_model(resnet_model, resnet_test_data, 'ResNet50')
+resnet_model.save(os.path.join(OUTPUT_DIR, 'resnet50_brain_tumor.keras'))
+print("ResNet50 model saved.")
+
+# =============================================================================
+# SECTION 7 — Model 4: EfficientNetB0 (Transfer Learning + Fine-tuning)
+# =============================================================================
+eff_train_datagen = ImageDataGenerator(
+    preprocessing_function=eff_preprocess,
+    rotation_range=10,
+    zoom_range=0.1,
+    horizontal_flip=True,
+    validation_split=0.2
+)
+eff_test_datagen = ImageDataGenerator(preprocessing_function=eff_preprocess)
+
+eff_train_data = eff_train_datagen.flow_from_directory(
+    train_dir, target_size=(224, 224), batch_size=32,
+    class_mode='categorical', subset='training', seed=SEED
+)
+eff_val_data = eff_train_datagen.flow_from_directory(
+    train_dir, target_size=(224, 224), batch_size=32,
+    class_mode='categorical', subset='validation', seed=SEED
+)
+eff_test_data = eff_test_datagen.flow_from_directory(
+    test_dir, target_size=(224, 224), batch_size=32,
+    class_mode='categorical', shuffle=False
+)
+
+# FIX 1: fresh EarlyStopping
+early_stop_eff = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
+
+base_eff = EfficientNetB0(weights='imagenet', include_top=False, input_shape=(224, 224, 3))
+base_eff.trainable = True
+for layer in base_eff.layers[:-20]:
+    layer.trainable = False
+
+eff_model = models.Sequential([
+    base_eff,
+    layers.GlobalAveragePooling2D(),
+    layers.BatchNormalization(),
+    layers.Dense(128, activation='relu'),
+    layers.Dropout(0.3),
+    layers.Dense(NUM_CLASSES, activation='softmax')
+])
+eff_model.compile(
+    optimizer=Adam(learning_rate=1e-5),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+eff_model.summary()
+
+eff_history = eff_model.fit(
+    eff_train_data,
+    validation_data=eff_val_data,
+    epochs=15,
+    callbacks=[early_stop_eff]
+)
+
+eff_table = make_history_table(eff_history)
+print(eff_table)
+eff_table.to_csv(os.path.join(OUTPUT_DIR, 'EfficientNetB0_history.csv'), index=False)
+
+best_eff_row = eff_table.loc[eff_table['Validation Accuracy (%)'].idxmax()]
+print("\nBest EfficientNetB0 epoch:\n", best_eff_row)
+
+plot_history(eff_history, 'EfficientNetB0')
+
+# FIX 2: no preprocess_fn
+eff_test_acc = evaluate_model(eff_model, eff_test_data, 'EfficientNetB0')
+eff_model.save(os.path.join(OUTPUT_DIR, 'efficientnetb0_brain_tumor.keras'))
+print("EfficientNetB0 model saved.")
+
+# =============================================================================
+# SECTION 8 — Final Model Comparison Table + Bar Chart
+# =============================================================================
+results = pd.DataFrame({
+    'Model': ['CNN', 'VGG16', 'ResNet50', 'EfficientNetB0'],
+    'Test Accuracy (%)': [cnn_test_acc, vgg_test_acc, resnet_test_acc, eff_test_acc]
+})
+print("\n===== Final Model Comparison =====")
+print(results.to_string(index=False))
+results.to_csv(os.path.join(OUTPUT_DIR, 'model_comparison.csv'), index=False)
+
+plt.figure(figsize=(8, 5))
+colors = ['#4C72B0', '#DD8452', '#55A868', '#C44E52']
+plt.bar(results['Model'], results['Test Accuracy (%)'], color=colors, width=0.5)
+plt.ylim(70, 100)
+plt.ylabel('Test Accuracy (%)')
+plt.title('Model Comparison — Test Set Accuracy')
+for i, v in enumerate(results['Test Accuracy (%)']):
+    plt.text(i, v + 0.3, f'{v:.2f}%', ha='center', fontsize=11)
+plt.tight_layout()
+plt.savefig(os.path.join(OUTPUT_DIR, 'model_comparison.png'), dpi=150)
+plt.show()
+print("Saved: model_comparison.png")
+
+# =============================================================================
+# SECTION 9 — Grad-CAM for VGG16 (20 images, 5 per class)
+# FIX 3: tape.watch(conv_output) added inside make_gradcam_heatmap_vgg
+# FIX 4: function renamed run_gradcam_vgg (no conflict with generic run_gradcam)
+# FIX 5: plt.savefig() added — all plots saved to /kaggle/working/
+# FIX 6: redundant re-import of vgg_preprocess removed
+# =============================================================================
+
+image_paths = [
+    # glioma
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/glioma/Te-gl_1.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/glioma/Te-gl_10.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/glioma/Te-gl_100.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/glioma/Te-gl_101.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/glioma/Te-gl_102.jpg",
+    # meningioma
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/meningioma/Te-aug-me_1.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/meningioma/Te-aug-me_10.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/meningioma/Te-aug-me_100.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/meningioma/Te-aug-me_101.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/meningioma/Te-aug-me_102.jpg",
+    # pituitary
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/pituitary/Te-pi_1.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/pituitary/Te-pi_10.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/pituitary/Te-pi_100.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/pituitary/Te-pi_101.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/pituitary/Te-pi_102.jpg",
+    # notumor
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/notumor/Te-no_1.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/notumor/Te-no_10.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/notumor/Te-no_100.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/notumor/Te-no_101.jpg",
+    "/kaggle/input/datasets/masoudnickparvar/brain-tumor-mri-dataset/Testing/notumor/Te-no_102.jpg",
+]
+
+assert len(image_paths) == 20, f"Expected 20 paths, got {len(image_paths)}"
+
+# Run Grad-CAM for all 20 images — each is saved to /kaggle/working/
+for i, path in enumerate(image_paths):
+    run_gradcam_vgg(path, save_index=i)
+
+# =============================================================================
+# DONE — Summary of all saved output files
+# =============================================================================
+print("\n" + "="*60)
+print("ALL OUTPUT FILES SAVED TO /kaggle/working/")
+print("="*60)
+saved_files = sorted(os.listdir(OUTPUT_DIR))
+for f in saved_files:
+    print(f"  {f}")
+print("="*60)
+print("Go to the OUTPUT tab in Kaggle to download these files.")
